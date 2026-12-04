@@ -1,7 +1,7 @@
 // Peek Buddy: a little character that keeps you company while a reply is being made.
 // No AI calls; it never touches the chat or the input.
 import { STYLES, pickLine } from './lines.js';
-import { buddyFor, assign, migrate } from './buddies.js';
+import { buddyFor, assign, migrate, POSITIONS, ANIMATIONS } from './buddies.js';
 
 const KEY = 'peekBuddy';
 const MAX_IMAGE = 1.5 * 1024 * 1024;
@@ -33,6 +33,9 @@ let current = null; // buddy being shown
 let panel;
 let editing = 0; // buddy being edited in the panel
 let listOpen = false;
+let dismissed = false; // hidden by the person until the next generation
+let idleTimer = null;
+let lastLook = '';
 
 const character = () => {
     const c = ctx();
@@ -55,12 +58,20 @@ function say(kind) {
 }
 
 function place() {
+    if (current?.pos.startsWith('t')) {
+        const bar = document.querySelector('#top-bar');
+        buddy.style.top = `${(bar ? bar.getBoundingClientRect().bottom : 0) + 4}px`;
+        buddy.style.bottom = 'auto';
+        return;
+    }
     const form = document.querySelector('#send_form');
+    buddy.style.top = 'auto';
     if (form) buddy.style.bottom = `${window.innerHeight - form.getBoundingClientRect().top - 4}px`;
 }
 
 function show(kind, buddyChoice) {
     clearTimeout(leave);
+    if (dismissed && !buddyChoice) return;
     current = buddyChoice ?? buddyFor(settings(), character()?.avatar);
     if (!current) {
         buddy.classList.remove('pb-in');
@@ -70,15 +81,56 @@ function show(kind, buddyChoice) {
     picture.hidden = !source;
     if (source && picture.getAttribute('src') !== source) picture.src = source;
     buddy.classList.toggle('pb-round', !(current.source === 'custom' && current.image));
+    buddy.classList.toggle('pb-flip', current.flip);
     buddy.style.setProperty('--pb-size', `${current.size}px`);
+    buddy.style.setProperty('--pb-speed', current.speed);
     say(kind);
+
+    // When position or animation changed while hidden, jump to the new start pose without animating.
+    const look = `${current.pos}|${current.anim}`;
+    const jump = !buddy.classList.contains('pb-in') && look !== lastLook;
+    if (jump) buddy.classList.add('pb-instant');
+    buddy.dataset.pos = current.pos;
+    buddy.dataset.anim = current.anim;
+    lastLook = look;
     place();
+    if (jump) {
+        void buddy.offsetWidth;
+        buddy.classList.remove('pb-instant');
+        void buddy.offsetWidth;
+    }
     buddy.classList.add('pb-in');
 }
+
+const displayMs = () => (current?.time ?? 2.5) * 1000;
 
 function hideAfter(ms) {
     clearTimeout(leave);
     leave = setTimeout(() => buddy.classList.remove('pb-in'), ms);
+}
+
+function dismiss() {
+    if (waiting) dismissed = true; // stays away until the next generation
+    clearTimeout(leave);
+    buddy.classList.remove('pb-in');
+}
+
+function idlePop() {
+    const c = ctx();
+    const s = settings();
+    if (!s.enabled || !s.idle || waiting || document.hidden || document.body.dataset.generating) return;
+    if (c.characterId === undefined && !c.groupId) return;
+    if (buddy.classList.contains('pb-in')) return;
+    const choice = buddyFor(s, character()?.avatar);
+    if (!choice || !String(choice.lines.idle ?? '').trim()) return;
+    show('idle', choice);
+    hideAfter(displayMs());
+}
+
+function scheduleIdle() {
+    clearTimeout(idleTimer);
+    if (!settings().idle) return;
+    idleTimer = setTimeout(() => { idlePop(); scheduleIdle(); }, (60 + Math.random() * 120) * 1000);
 }
 
 function stopTimers() {
@@ -90,6 +142,7 @@ function start() {
     if (!settings().enabled || !buddyFor(settings(), character()?.avatar)) return;
     stopTimers();
     waiting = true;
+    dismissed = false;
     show('waiting');
     rotate = setInterval(() => { say('waiting'); place(); }, 5000);
     // Safety net in case no "ended" event arrives.
@@ -105,7 +158,7 @@ function finish(kind) {
     waiting = false;
     stopTimers();
     show(kind);
-    hideAfter(2500);
+    hideAfter(displayMs());
 }
 
 const ignored = (type, dryRun) => dryRun || type === 'quiet' || type === 'impersonate';
@@ -124,10 +177,34 @@ function check(label, checked, onChange) {
 
 const save = () => ctx().saveSettingsDebounced();
 
-function test() {
+function test(replay = false) {
     if (waiting) return;
+    dismissed = false;
+    if (replay) {
+        // Hide instantly so the entrance can be seen again.
+        buddy.classList.add('pb-instant');
+        buddy.classList.remove('pb-in');
+        void buddy.offsetWidth;
+        buddy.classList.remove('pb-instant');
+        void buddy.offsetWidth;
+    }
     show('waiting', settings().buddies[editing]);
     hideAfter(3000);
+}
+
+function slider(label, min, max, step, value, format, onInput, onChange) {
+    const out = el('span', { textContent: format(value) });
+    const input = el('input', { type: 'range', min, max, step, value });
+    input.addEventListener('input', () => { out.textContent = format(Number(input.value)); onInput(Number(input.value)); });
+    if (onChange) input.addEventListener('change', () => onChange(Number(input.value)));
+    return el('label', {}, `${label}: `, out, input);
+}
+
+function choice(options, value, onChange) {
+    const select = el('select', { className: 'text_pole' }, ...options.map(([v, text]) => el('option', { value: v, textContent: text })));
+    select.value = value;
+    select.addEventListener('change', () => onChange(select.value));
+    return select;
 }
 
 function renderPanel() {
@@ -183,8 +260,13 @@ function renderPanel() {
         reader.readAsDataURL(picked);
     });
 
-    const size = el('input', { type: 'range', min: 48, max: 160, step: 4, value: item.size });
-    size.addEventListener('input', () => { item.size = Number(size.value); save(); test(); });
+    const size = slider('Size', 48, 160, 4, item.size, (v) => `${v}px`, (v) => { item.size = v; save(); test(); });
+    const position = choice(POSITIONS, item.pos, (v) => { item.pos = v; save(); test(true); });
+    const animation = choice(ANIMATIONS, item.anim, (v) => { item.anim = v; save(); test(true); });
+    const speed = slider('Animation speed', 0.5, 2, 0.1, item.speed, (v) => `${v.toFixed(1)}×`,
+        (v) => { item.speed = v; save(); }, () => test(true));
+    const time = slider('Display time', 1, 10, 0.5, item.time, (v) => `${v.toFixed(1)}s`, (v) => { item.time = v; save(); });
+    const flip = check('Flip image horizontally', item.flip, (on) => { item.flip = on; save(); test(); });
 
     let who;
     if (isGlobal) {
@@ -208,9 +290,12 @@ function renderPanel() {
             el('summary', { textContent: `Used by ${item.chars.length} character(s)` }), filter, el('div', { className: 'pb-chars' }, ...rows));
     }
 
-    const labels = { waiting: 'While waiting', tap: 'When tapped', bye: 'Goodbye', fail: 'Stopped or failed' };
+    const labels = {
+        waiting: 'While waiting', tap: 'When tapped', bye: 'Goodbye', fail: 'Stopped or failed',
+        idle: 'Idle (pops up on its own)',
+    };
     const boxes = Object.entries(labels).map(([key, label]) => {
-        const box = el('textarea', { className: 'text_pole', rows: 3, value: item.lines[key] });
+        const box = el('textarea', { className: 'text_pole', rows: 3, value: item.lines[key] ?? '' });
         box.addEventListener('input', () => { item.lines[key] = box.value; save(); });
         return el('label', {}, label, box);
     });
@@ -229,12 +314,18 @@ function renderPanel() {
             if (!on) { waiting = false; stopTimers(); buddy.classList.remove('pb-in'); }
             save();
         }),
+        check('Idle chat (pops up on its own every 1-3 min)', s.idle, (on) => { s.idle = on; save(); scheduleIdle(); }),
         el('div', { className: 'pb-row' }, picker, add, remove),
         who,
         el('label', {}, 'Picture', source),
         el('label', {}, 'Import image or GIF (max 1.5 MB)', file),
-        el('label', {}, 'Size', size),
-        button('Test buddy', test),
+        size,
+        el('label', {}, 'Position', position),
+        el('label', {}, 'Animation', animation),
+        speed,
+        time,
+        flip,
+        button('Test buddy', () => test(true)),
         el('label', {}, 'Example style', style), apply,
         el('small', { textContent: 'One line per row, any language. {char} = character name.' }),
         ...boxes);
@@ -259,12 +350,28 @@ jQuery(() => {
     open.addEventListener('click', toggle);
     open.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
 
+    // Tap = say something. Double-tap or long-press = send it away.
+    let lastTap = 0;
+    let press = null;
+    let longPressed = false;
+    picture.addEventListener('pointerdown', () => {
+        longPressed = false;
+        clearTimeout(press);
+        press = setTimeout(() => { longPressed = true; dismiss(); }, 600);
+    });
+    for (const type of ['pointerup', 'pointerleave', 'pointercancel']) picture.addEventListener(type, () => clearTimeout(press));
+    picture.addEventListener('contextmenu', (e) => e.preventDefault());
+    picture.addEventListener('dragstart', (e) => e.preventDefault());
     picture.addEventListener('click', () => {
+        if (longPressed) { longPressed = false; return; }
+        const now = Date.now();
+        if (now - lastTap < 350) { lastTap = 0; dismiss(); return; }
+        lastTap = now;
         say('tap');
         buddy.classList.remove('pb-poke');
         void buddy.offsetWidth; // restart the animation
         buddy.classList.add('pb-poke');
-        if (!waiting) hideAfter(2000);
+        if (!waiting) hideAfter(displayMs());
     });
 
     eventSource.on(eventTypes.GENERATION_AFTER_COMMANDS, (type, _options, dryRun) => { if (!ignored(type, dryRun)) start(); });
@@ -275,8 +382,11 @@ jQuery(() => {
     eventSource.on(eventTypes.GENERATION_ENDED, () => setTimeout(() => finish('fail'), 800));
     eventSource.on(eventTypes.CHAT_CHANGED, () => {
         waiting = false;
+        dismissed = false;
         stopTimers();
         buddy.classList.remove('pb-in');
     });
     window.addEventListener('resize', place);
+    scheduleIdle();
 });
+                   
